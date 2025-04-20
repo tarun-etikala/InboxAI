@@ -5,45 +5,36 @@ on:
     branches: [main]
     paths:
       - 'data_pipeline/airflow/dags/**'  # Only trigger on DAG changes
-  workflow_dispatch:
+  
 
 jobs:
-  sync-dags:
+  deploy:
     runs-on: self-hosted
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v3
         with:
-          fetch-depth: 0  # Get full commit history
-
-      - name: Atomic DAG Sync
+          fetch-depth: 0
+      - name: Copy DAGs to Airflow
         run: |
-          # Config
-          SRC_DIR="$GITHUB_WORKSPACE/data_pipeline/airflow/dags"
-          TARGET_DIR="/home/ubuntu/InboxAI/data_pipeline/airflow/dags"
-          
-          # Create directory structure (if missing)
-          sudo mkdir -p "$TARGET_DIR"
-          
-          # Maintainable sync command:
-          # 1. Preserves timestamps (-t)
-          # 2. Mirrors source exactly (--delete)
-          # 3. Retries on failure (--retries)
-          sudo rsync -avrt \
-              --delete \
-              --chown=ubuntu:ubuntu \
-              --retries=3 \
-              --exclude='*.pyc' \
-              --exclude='__pycache__' \
-              "$SRC_DIR/" "$TARGET_DIR/"
-
-          # Verify sync
-          echo "Synced DAGs:"
-          ls -l "$TARGET_DIR"
-          echo "Total DAG files: $(find "$TARGET_DIR" -type f -name '*.py' | wc -l)"
-
-      - name: Trigger Airflow Rescan (Optional)
+          # Copy the DAGs to the Airflow directory
+          cp -r data_pipeline/airflow/dags/* ~/airflow/dags/
+          # Restart Airflow to pick up the new DAGs
+          sudo systemctl restart airflow-webserver
+          sudo systemctl restart airflow-scheduler
+      - name: Check Airflow heartbeat
         run: |
-          # Only needed if you changed min_file_process_interval
-          airflow db reset --yes || true
-          airflow dags reserialize || true
+          RESPONSE=$(curl -s http://${{ secrets.HOST }}:8080/health)
+          echo "Airflow Response: $RESPONSE"
+          
+          SCHEDULER_HEALTH=$(echo "$RESPONSE" | jq -r '.scheduler.status')
+          TRIGGERER_HEALTH=$(echo "$RESPONSE" | jq -r '.triggerer.status')
+          
+          if [[ "$SCHEDULER_HEALTH" == "healthy" && "$TRIGGERER_HEALTH" == "healthy" ]]; then
+            echo "✅ Airflow scheduler and triggerer are healthy"
+          else
+            echo "❌ Airflow health check failed"
+            exit 1
+          fi
+      - name: Success
+        run: echo "✅ DAGs synced successfully!"
